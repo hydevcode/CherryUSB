@@ -34,6 +34,10 @@ USB_NOCACHE_RAM_SECTION struct dwc2_udc {
     struct dwc2_user_params user_params;
     struct dwc2_ep_state in_ep[16];  /*!< IN endpoint parameters*/
     struct dwc2_ep_state out_ep[16]; /*!< OUT endpoint parameters */
+    volatile bool is_connected;
+    volatile uint32_t last_activity;
+    volatile uint16_t last_sof_fn;
+    volatile uint8_t disconnect_cnt;
 } g_dwc2_udc[CONFIG_USBDEV_MAX_BUS];
 
 static inline int dwc2_reset(uint8_t busid)
@@ -95,14 +99,13 @@ static inline int dwc2_core_init(uint8_t busid)
                 regval &= ~USB_OTG_GUSBCFG_PHYIF16;
                 regval &= ~USB_OTG_GUSBCFG_DDR_SEL;
 
+                if (g_dwc2_udc[busid].user_params.phy_utmi_width == 16) {
+                    regval |= USB_OTG_GUSBCFG_PHYIF16;
+                }
                 break;
             case DWC2_PHY_TYPE_PARAM_UTMI:
                 regval &= ~USB_OTG_GUSBCFG_ULPI_UTMI_SEL;
                 regval &= ~USB_OTG_GUSBCFG_PHYIF16;
-
-                if (g_dwc2_udc[busid].user_params.phy_utmi_width == 16) {
-                    regval |= USB_OTG_GUSBCFG_PHYIF16;
-                }
                 break;
 
             default:
@@ -679,6 +682,41 @@ uint8_t usbd_get_port_speed(uint8_t busid)
     return speed;
 }
 
+static void dwc2_update_activity(uint8_t busid)
+{
+    g_dwc2_udc[busid].last_activity = rt_tick_get() * (1000 / RT_TICK_PER_SECOND);
+}
+
+void usbd_poll_connect_status(uint8_t busid)
+{
+    #define USB_OTG_DSTS_FNSOF_POS      8
+    #define USB_OTG_DSTS_FNSOF_MASK     (0x3FFFUL << USB_OTG_DSTS_FNSOF_POS)
+    #define USB_DISCONNECT_DEBOUNCE      3
+
+    if (!g_dwc2_udc[busid].is_connected) {
+        return;
+    }
+
+    uint16_t current_fn = (uint16_t)((USB_OTG_DEV->DSTS & USB_OTG_DSTS_FNSOF_MASK) >> USB_OTG_DSTS_FNSOF_POS);
+    uint16_t last_fn = g_dwc2_udc[busid].last_sof_fn;
+
+    if (current_fn != last_fn) {
+        /* Frame number changed, SOF is alive */
+        g_dwc2_udc[busid].last_sof_fn = current_fn;
+        g_dwc2_udc[busid].disconnect_cnt = 0;
+        return;
+    }
+
+    /* Frame number unchanged */
+    g_dwc2_udc[busid].disconnect_cnt++;
+
+    if (g_dwc2_udc[busid].disconnect_cnt >= USB_DISCONNECT_DEBOUNCE) {
+        g_dwc2_udc[busid].is_connected = false;
+        g_dwc2_udc[busid].disconnect_cnt = 0;
+        usbd_event_disconnect_handler(busid);
+    }
+}
+
 int usbd_ep_open(uint8_t busid, const struct usb_endpoint_descriptor *ep)
 {
     uint8_t ep_idx = USB_EP_GET_IDX(ep->bEndpointAddress);
@@ -1061,6 +1099,7 @@ void USBD_IRQHandler(uint8_t busid)
                     epint = dwc2_get_outep_intstatus(busid, ep_idx);
 
                     if ((epint & USB_OTG_DOEPINT_XFRC) == USB_OTG_DOEPINT_XFRC) {
+                        dwc2_update_activity(busid);
                         if (ep_idx == 0) {
                             if (usbd_get_ep0_next_state(busid) == USBD_EP0_STATE_SETUP) {
                                 goto process_setup; // goto ep0 setup, xfer_len is not used
@@ -1100,6 +1139,7 @@ process_setup:
                         if (g_dwc2_udc[busid].user_params.device_dma_enable) {
                             usb_dcache_invalidate((uintptr_t)&g_dwc2_udc[busid].setup, USB_ALIGN_UP(8, CONFIG_USB_ALIGN_SIZE));
                         }
+                        dwc2_update_activity(busid);
                         usbd_event_ep0_setup_complete_handler(busid, (uint8_t *)&g_dwc2_udc[busid].setup);
                     }
                 }
@@ -1115,6 +1155,7 @@ process_setup:
                     epint = dwc2_get_inep_intstatus(busid, ep_idx);
 
                     if ((epint & USB_OTG_DIEPINT_XFRC) == USB_OTG_DIEPINT_XFRC) {
+                        dwc2_update_activity(busid);
                         if (ep_idx == 0) {
                             g_dwc2_udc[busid].in_ep[ep_idx].actual_xfer_len = g_dwc2_udc[busid].in_ep[ep_idx].xfer_len - ((USB_OTG_INEP(ep_idx)->DIEPTSIZ) & USB_OTG_DIEPTSIZ_XFRSIZ);
                             g_dwc2_udc[busid].in_ep[ep_idx].xfer_len = 0;
@@ -1185,6 +1226,15 @@ process_setup:
             dwc2_set_turnaroundtime(busid, usbd_dwc2_get_system_clock(), dwc2_get_devspeed(busid));
 
             USB_OTG_DEV->DCTL |= USB_OTG_DCTL_CGINAK;
+
+            /* Enumeration done - USB connected */
+            if (!g_dwc2_udc[busid].is_connected) {
+                g_dwc2_udc[busid].is_connected = true;
+                dwc2_update_activity(busid);  /* Update activity timestamp */
+                usbd_event_connect_handler(busid);
+            } else {
+                dwc2_update_activity(busid);  /* Still connected, update activity */
+            }
 
             /* Start reading setup */
             dwc2_ep0_start_read_setup(busid, (uint8_t *)&g_dwc2_udc[busid].setup);
